@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+motor
+pymongo[srv]
+pydantic
+python-dotenv
+apscheduler
+twilio
+certifi
+dnspython
