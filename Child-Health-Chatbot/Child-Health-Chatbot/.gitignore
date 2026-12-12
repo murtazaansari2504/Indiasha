@@ -1,0 +1,10 @@
+.env
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+vectorstore/chroma_db/*
+!vectorstore/chroma_db/.gitkeep
+vectorstore/dataset_meta.json
+evaluation_report.json
