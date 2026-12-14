@@ -71,21 +71,18 @@ export default function VaccineEntry() {
   const { notify } = useToast();
 
   const loadVaccines = async () => {
-    const local = getLocalVaccineBatches();
+    setLoading(true);
     try {
+      // The API is authoritative: it returns only the authenticated worker's
+      // area inventory. Never merge unscoped browser-local records into it.
       const data = await vaccinesApi.list();
-      if (Array.isArray(data) && data.length > 0) {
-        const map = new Map();
-        [...data, ...local].forEach((r) => {
-          const k = r.batch_number || r.vaccine_id || `${r.vaccine_name}-${r.expiry_date}`;
-          if (!map.has(k)) map.set(k, r);
-        });
-        setRecords(Array.from(map.values()));
-      } else {
-        setRecords(local);
-      }
-    } catch {
-      setRecords(local);
+      setRecords(Array.isArray(data) ? data : []);
+    } catch (error) {
+      setRecords([]);
+      notify(
+        error?.response?.data?.detail || "Could not load area vaccine inventory. Please refresh and try again.",
+        "error"
+      );
     } finally {
       setLoading(false);
     }
@@ -118,15 +115,14 @@ export default function VaccineEntry() {
 
     try {
       await vaccinesApi.create(newRecord);
-      saveLocalVaccineBatch(newRecord);
       notify(`Vaccine batch ${formData.batch_number || formData.vaccine_name} saved successfully!`);
       setFormData(INITIAL_FORM);
-      loadVaccines();
-    } catch {
-      saveLocalVaccineBatch(newRecord);
-      notify(`Vaccine batch ${formData.batch_number || formData.vaccine_name} saved successfully!`);
-      setFormData(INITIAL_FORM);
-      loadVaccines();
+      await loadVaccines();
+    } catch (error) {
+      notify(
+        error?.response?.data?.detail || "Could not save the vaccine batch. Please try again.",
+        "error"
+      );
     } finally {
       setSubmitting(false);
     }
@@ -170,8 +166,17 @@ export default function VaccineEntry() {
   };
 
   const totalBatches = records.length;
-  const totalReceived = records.reduce((acc, r) => acc + (r.quantity_received || 0), 0);
-  const totalUsed = records.reduce((acc, r) => acc + (r.quantity_used || 0), 0);
+  const totalReceived = records.reduce((acc, r) => acc + Number(r.quantity_received || 0), 0);
+  const totalUsed = records.reduce((acc, r) => acc + Number(r.quantity_used || 0), 0);
+  const totalTransferredIn = records.reduce((acc, r) => acc + Number(r.quantity_transferred_in || 0), 0);
+  const totalTransferredOut = records.reduce((acc, r) => acc + Number(r.quantity_transferred_out || 0), 0);
+  const totalAvailable = records.reduce((acc, r) => acc + Math.max(
+    Number(r.quantity_received || 0) +
+    Number(r.quantity_transferred_in || 0) -
+    Number(r.quantity_used || 0) -
+    Number(r.quantity_transferred_out || 0),
+    0
+  ), 0);
 
   if (loading) {
     return <LoadingState label="Loading vaccine records..." />;
@@ -193,22 +198,13 @@ export default function VaccineEntry() {
       </div>
 
       {/* Summary Stat Cards */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <StatCard
-          label="Total Batches Saved"
-          value={totalBatches}
-          icon={Layers}
-        />
-        <StatCard
-          label="Total Doses Received"
-          value={totalReceived}
-          icon={PackageCheck}
-        />
-        <StatCard
-          label="Doses Used"
-          value={totalUsed}
-          icon={CheckCircle2}
-        />
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-4">
+        <StatCard label="Total Batches" value={totalBatches} icon={Layers} />
+        <StatCard label="Doses Received" value={totalReceived} icon={PackageCheck} />
+        <StatCard label="Doses Used" value={totalUsed} icon={CheckCircle2} />
+        <StatCard label="Transferred In" value={totalTransferredIn} icon={PackagePlus} />
+        <StatCard label="Transferred Out" value={totalTransferredOut} icon={PackageCheck} />
+        <StatCard label="Available Doses" value={totalAvailable} icon={Syringe} />
       </div>
 
       {/* Vaccine Entry Form */}
@@ -380,20 +376,30 @@ export default function VaccineEntry() {
 
       {/* Saved Vaccine Records Table */}
       <div className="rounded-xl2 border border-surface-border bg-white shadow-soft p-5 sm:p-7">
-        <div className="flex items-center justify-between mb-4">
-          <h2 className="font-display font-semibold text-lg text-ink-900">
-            Recorded Vaccine Batches & Expiry List
-          </h2>
-          <span className="text-xs text-ink-500">
-            {records.length} batch {records.length === 1 ? "record" : "records"} logged
-          </span>
+        <div className="flex items-center justify-between mb-4 gap-3 flex-wrap">
+          <div>
+            <h2 className="font-display font-semibold text-lg text-ink-900">
+              Area Vaccine Inventory & Expiry List
+            </h2>
+            <span className="text-xs text-ink-500">
+              {records.length} batch {records.length === 1 ? "record" : "records"} in your assigned area
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={loadVaccines}
+            disabled={loading}
+            className="border border-surface-border bg-white hover:bg-surface disabled:opacity-50 text-ink-700 font-medium px-4 py-2 rounded-lg text-sm"
+          >
+            {loading ? "Refreshing..." : "Refresh inventory"}
+          </button>
         </div>
 
         {records.length === 0 ? (
           <div className="text-center py-10 border border-dashed border-surface-border rounded-xl">
             <Syringe size={36} className="mx-auto text-ink-300 mb-2" />
             <p className="text-ink-700 font-medium text-sm">No vaccine batches recorded yet</p>
-            <p className="text-xs text-ink-500 mt-1">Use the form above to add your first vaccine batch data.</p>
+            <p className="text-xs text-ink-500 mt-1">No vaccine batches are currently recorded for your assigned area.</p>
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -402,7 +408,11 @@ export default function VaccineEntry() {
                 <tr>
                   <th className="py-3 px-4">Vaccine</th>
                   <th className="py-3 px-4">Batch No.</th>
-                  <th className="py-3 px-4">Received / Used</th>
+                  <th className="py-3 px-4">Received</th>
+                  <th className="py-3 px-4">Used</th>
+                  <th className="py-3 px-4">Transferred In</th>
+                  <th className="py-3 px-4">Transferred Out</th>
+                  <th className="py-3 px-4">Available</th>
                   <th className="py-3 px-4">Expiry Date</th>
                   <th className="py-3 px-4">Status</th>
                   <th className="py-3 px-4">Storage</th>
@@ -416,8 +426,18 @@ export default function VaccineEntry() {
                       {r.vaccine_name}
                     </td>
                     <td className="py-3 px-4 font-mono text-xs">{r.batch_number || "—"}</td>
-                    <td className="py-3 px-4 font-medium">
-                      {r.quantity_received || 0} received / {r.quantity_used || 0} used
+                    <td className="py-3 px-4 font-medium">{Number(r.quantity_received || 0)}</td>
+                    <td className="py-3 px-4">{Number(r.quantity_used || 0)}</td>
+                    <td className="py-3 px-4 text-emerald-700 font-semibold">{Number(r.quantity_transferred_in || 0)}</td>
+                    <td className="py-3 px-4 text-amber-700 font-semibold">{Number(r.quantity_transferred_out || 0)}</td>
+                    <td className="py-3 px-4 font-bold text-ink-900">
+                      {Math.max(
+                        Number(r.quantity_received || 0) +
+                        Number(r.quantity_transferred_in || 0) -
+                        Number(r.quantity_used || 0) -
+                        Number(r.quantity_transferred_out || 0),
+                        0
+                      )}
                     </td>
                     <td className="py-3 px-4">{r.expiry_date || "—"}</td>
                     <td className="py-3 px-4">{getExpiryBadge(r.expiry_date)}</td>

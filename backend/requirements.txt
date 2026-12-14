@@ -8,3 +8,6 @@ apscheduler
 twilio
 certifi
 dnspython
+PyJWT>=2.8.0
+pwdlib[argon2]>=0.2.0
+python-multipart>=0.0.9

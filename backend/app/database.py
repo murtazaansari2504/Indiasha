@@ -11,7 +11,6 @@ client = AsyncIOMotorClient(
 )
 db = client[MONGO_DB]
 
-# Collections
 children = db["children"]
 tasks = db["tasks"]
 predictions = db["predictions"]
@@ -25,7 +24,13 @@ async def ensure_indexes():
         await children.create_index("child_id", unique=True)
         await children.create_index("phone")
         await children.create_index("due_date")
+        await children.create_index("asha_id")
         await tasks.create_index("child_id")
-        print("[DATABASE] MongoDB Atlas indexes verified successfully.")
+        await tasks.create_index("asha_id")
+        await predictions.create_index("asha_id")
+        await vaccine_inventory.create_index("asha_id")
+        await asha_workers.create_index("asha_id", unique=True)
+        await asha_workers.create_index("phone", unique=True)
+        print("[DATABASE] MongoDB indexes verified successfully.")
     except Exception as e:
-        print(f"[DATABASE WARN] Index verify skipped: {e}")
+        print(f"[DATABASE WARN] Index verification skipped: {e}")

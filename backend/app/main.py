@@ -10,13 +10,15 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Depends
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from apscheduler.schedulers.background import BackgroundScheduler
 from bson import ObjectId
 
-from app.database import children, tasks, predictions, vaccine_inventory, svg_imports, ensure_indexes
+from app.database import children, tasks, predictions, vaccine_inventory, svg_imports, asha_workers, ensure_indexes
+from app.auth import router as auth_router, get_current_user, get_current_admin
+from app.config import CORS_ORIGINS
 from app.ml.predict import predict_dropout_risk, run_prediction
 from app.alert_service import scan_and_dispatch_alerts
 from app.chatbot_service import process_chat_message
@@ -29,6 +31,128 @@ def serialize(doc):
     if "created_at" in doc and isinstance(doc["created_at"], datetime):
         doc["created_at"] = doc["created_at"].isoformat()
     return doc
+
+
+
+def normalize_area_value(value):
+    return str(value or "").strip().lower()
+
+
+def get_area_identity(user):
+    values = [
+        normalize_area_value(user.get("state")),
+        normalize_area_value(user.get("district")),
+        normalize_area_value(user.get("assigned_area")),
+    ]
+    if not all(values):
+        raise HTTPException(status_code=403, detail="Your account is missing a complete area assignment. Contact the administrator.")
+    return values
+
+
+def get_area_key(user):
+    return json.dumps(get_area_identity(user), ensure_ascii=False, separators=(",", ":"))
+
+
+def get_record_area(user, payload=None):
+    """ASHA area comes only from the authenticated account; admins may select an area."""
+    if user.get("role") == "admin":
+        payload = payload or {}
+        area = {
+            "state": payload.get("state", ""),
+            "district": payload.get("district", ""),
+            "assigned_area": payload.get("assigned_area", ""),
+        }
+        area["area_key"] = get_area_key(area)
+        return area
+
+    area = {
+        "state": user.get("state", ""),
+        "district": user.get("district", ""),
+        "assigned_area": user.get("assigned_area", ""),
+    }
+    area["area_key"] = get_area_key(area)
+    return area
+
+
+def area_scope_query(user):
+    if user.get("role") == "admin":
+        return {}
+    state, district, assigned_area = get_area_identity(user)
+
+    def normalized_field(field):
+        return {"$toLower": {"$trim": {"input": {"$ifNull": [f"${field}", ""]}}}}
+
+    return {"$expr": {"$and": [
+        {"$eq": [normalized_field("state"), state]},
+        {"$eq": [normalized_field("district"), district]},
+        {"$eq": [normalized_field("assigned_area"), assigned_area]},
+    ]}}
+
+
+def combine_query(*parts):
+    clauses = [part for part in parts if part]
+    if not clauses:
+        return {}
+    return clauses[0] if len(clauses) == 1 else {"$and": clauses}
+
+
+async def get_area_worker_ids(user):
+    if user.get("role") == "admin":
+        return None
+    identity = get_area_identity(user)
+    accounts = await asha_workers.find({}).to_list(10000)
+    ids = {
+        account.get("asha_id")
+        for account in accounts
+        if account.get("asha_id") and [
+            normalize_area_value(account.get("state")),
+            normalize_area_value(account.get("district")),
+            normalize_area_value(account.get("assigned_area")),
+        ] == identity
+    }
+    ids.add(user["asha_id"])
+    return sorted(ids)
+
+
+async def get_area_child_identifiers(user):
+    if user.get("role") == "admin":
+        return None
+    docs = await children.find(area_scope_query(user), {"child_id": 1}).to_list(10000)
+    identifiers = set()
+    for doc in docs:
+        if doc.get("child_id"):
+            identifiers.add(str(doc["child_id"]))
+        if doc.get("_id") is not None:
+            identifiers.add(str(doc["_id"]))
+    return sorted(identifiers)
+
+
+async def task_scope_query(user):
+    if user.get("role") == "admin":
+        return {}
+    worker_ids = await get_area_worker_ids(user)
+    child_ids = await get_area_child_identifiers(user)
+    alternatives = []
+    if child_ids:
+        alternatives.append({"child_id": {"$in": child_ids}})
+    if worker_ids:
+        alternatives.append({
+            "$and": [
+                {"asha_id": {"$in": worker_ids}},
+                {"$or": [{"child_id": {"$exists": False}}, {"child_id": None}, {"child_id": ""}]},
+            ]
+        })
+    return {"$or": alternatives} if alternatives else {"_id": {"$exists": False}}
+
+
+async def inventory_scope_query(user):
+    if user.get("role") == "admin":
+        return {}
+    worker_ids = await get_area_worker_ids(user)
+    return {"$or": [
+        {"area_key": get_area_key(user)},
+        {"asha_id": {"$in": worker_ids}},
+    ]}
 
 
 def run_async_scan():
@@ -68,11 +192,13 @@ app = FastAPI(title="INDIAsha API", version="2.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=CORS_ORIGINS,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+app.include_router(auth_router)
 
 
 @app.get("/")
@@ -84,7 +210,7 @@ def root():
 # Manual Alert Trigger Endpoint
 # ---------------------------------------------------------------------------
 @app.post("/api/alerts/trigger-now")
-async def trigger_alerts_endpoint():
+async def trigger_alerts_endpoint(admin: dict = Depends(get_current_admin)):
     result = await scan_and_dispatch_alerts()
     return result
 
@@ -94,9 +220,9 @@ async def trigger_alerts_endpoint():
 # ---------------------------------------------------------------------------
 @app.get("/api/tasks/export")
 @app.get("/tasks/export")
-async def export_tasks_csv():
+async def export_tasks_csv(current_user: dict = Depends(get_current_user)):
     """Fetches all tasks with child details from MongoDB and streams as CSV."""
-    docs = await tasks.find({}).to_list(5000)
+    docs = await tasks.find(await task_scope_query(current_user)).to_list(5000)
 
     output = io.StringIO()
     writer = csv.writer(output)
@@ -136,18 +262,23 @@ async def export_tasks_csv():
 
 @app.get("/api/tasks")
 @app.get("/tasks")
-async def get_tasks(status: str = Query(default="All")):
-    query = {}
-    if status and status != "All":
-        query["status"] = status
+async def get_tasks(status: str = Query(default="All"), current_user: dict = Depends(get_current_user)):
+    query = combine_query(
+        await task_scope_query(current_user),
+        {"status": status} if status and status != "All" else {},
+    )
     docs = await tasks.find(query).to_list(1000)
     return [serialize(d) for d in docs]
 
 
 @app.patch("/api/tasks/{task_id}")
-async def update_task(task_id: str, payload: dict):
+async def update_task(task_id: str, payload: dict, current_user: dict = Depends(get_current_user)):
+    try:
+        task_object_id = ObjectId(task_id)
+    except Exception:
+        raise HTTPException(status_code=404, detail="Task not found")
     res = await tasks.update_one(
-        {"_id": ObjectId(task_id)},
+        combine_query({"_id": task_object_id}, await task_scope_query(current_user)),
         {"$set": {"status": payload.get("status", "Completed")}},
     )
     if res.matched_count == 0:
@@ -160,7 +291,7 @@ async def update_task(task_id: str, payload: dict):
 # ---------------------------------------------------------------------------
 @app.post("/api/children")
 @app.post("/children")
-async def create_child(payload: dict):
+async def create_child(payload: dict, current_user: dict = Depends(get_current_user)):
     try:
         child_id = payload.get("child_id") or f"CH-{uuid.uuid4().hex[:6].upper()}"
         prev_doses = int(payload.get("previous_doses", 0))
@@ -172,8 +303,14 @@ async def create_child(payload: dict):
         phone_num = str(payload.get("phone") or payload.get("parent_phone") or "9876543210")
         due_val = payload.get("due_date") or payload.get("next_vaccine_due_month") or (datetime.now(timezone.utc)).strftime("%Y-%m-%d")
 
+        record_area = get_record_area(current_user, payload)
         child_doc = {
             **payload,
+            "asha_id": current_user["asha_id"],
+            "state": record_area["state"],
+            "district": record_area["district"],
+            "assigned_area": record_area["assigned_area"],
+            "area_key": record_area["area_key"],
             "child_id": child_id,
             "name": c_name,
             "child_name": c_name,
@@ -199,6 +336,11 @@ async def create_child(payload: dict):
 
         await predictions.insert_one({
             "child_id": child_id,
+            "asha_id": current_user["asha_id"],
+            "area_key": record_area["area_key"],
+            "state": record_area["state"],
+            "district": record_area["district"],
+            "assigned_area": record_area["assigned_area"],
             "dropout_probability": prediction["dropout_probability"],
             "risk_level": prediction["risk_level"],
             "top_factors": prediction.get("top_factors", []),
@@ -208,6 +350,8 @@ async def create_child(payload: dict):
         if prediction["risk_level"] in ("High", "Medium"):
             await tasks.insert_one({
                 "child_id": child_id,
+                "asha_id": current_user["asha_id"],
+                "area_key": record_area["area_key"],
                 "child_name": payload.get("name"),
                 "task_type": "Follow-up visit",
                 "priority": prediction["risk_level"],
@@ -224,23 +368,25 @@ async def create_child(payload: dict):
             "name": payload.get("name"),
             "prediction": prediction,
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
 @app.get("/api/children")
 @app.get("/children")
-async def get_children(risk: str = Query(default="All"), search: str = Query(default="")):
-    query = {}
-    if risk and risk != "All":
-        query["risk_level"] = risk
-    if search:
-        query["$or"] = [
-            {"name": {"$regex": search, "$options": "i"}},
-            {"child_id": {"$regex": search, "$options": "i"}},
-            {"parent_name": {"$regex": search, "$options": "i"}},
-        ]
-
+async def get_children(risk: str = Query(default="All"), search: str = Query(default=""), current_user: dict = Depends(get_current_user)):
+    search_clause = {"$or": [
+        {"name": {"$regex": search, "$options": "i"}},
+        {"child_id": {"$regex": search, "$options": "i"}},
+        {"parent_name": {"$regex": search, "$options": "i"}},
+    ]} if search else {}
+    query = combine_query(
+        area_scope_query(current_user),
+        {"risk_level": risk} if risk and risk != "All" else {},
+        search_clause,
+    )
     docs = await children.find(query).to_list(1000)
     clean_docs = [
         d for d in docs
@@ -249,27 +395,21 @@ async def get_children(risk: str = Query(default="All"), search: str = Query(def
     return [serialize(d) for d in clean_docs]
 
 
-async def find_child_by_id(child_id: str):
+async def find_child_by_id(child_id: str, current_user: dict):
     if not child_id:
         return None
-    doc = await children.find_one({"child_id": child_id})
-    if not doc:
-        doc = await children.find_one({"_id": child_id})
-    if not doc:
-        doc = await children.find_one({"id": child_id})
-    if not doc:
-        try:
-            from bson import ObjectId
-            doc = await children.find_one({"_id": ObjectId(child_id)})
-        except Exception:
-            pass
-    return doc
+    identifiers = [{"child_id": child_id}, {"_id": child_id}, {"id": child_id}]
+    try:
+        identifiers.append({"_id": ObjectId(child_id)})
+    except Exception:
+        pass
+    return await children.find_one(combine_query(area_scope_query(current_user), {"$or": identifiers}))
 
 
 @app.get("/api/children/{child_id}")
 @app.get("/children/{child_id}")
-async def get_child_details(child_id: str):
-    doc = await find_child_by_id(child_id)
+async def get_child_details(child_id: str, current_user: dict = Depends(get_current_user)):
+    doc = await find_child_by_id(child_id, current_user)
     if not doc:
         raise HTTPException(status_code=404, detail="Child not found")
 
@@ -291,8 +431,8 @@ async def get_child_details(child_id: str):
 @app.post("/api/children/{child_id}/vaccinations")
 @app.post("/children/{child_id}/vaccination-complete")
 @app.post("/children/{child_id}/vaccinations")
-async def record_vaccination(child_id: str, payload: dict = None):
-    doc = await find_child_by_id(child_id)
+async def record_vaccination(child_id: str, payload: dict = None, current_user: dict = Depends(get_current_user)):
+    doc = await find_child_by_id(child_id, current_user)
     if not doc:
         raise HTTPException(status_code=404, detail="Child not found")
 
@@ -304,7 +444,7 @@ async def record_vaccination(child_id: str, payload: dict = None):
     remaining = max(total - new_prev, 0)
 
     await children.update_one(
-        {"_id": doc_id},
+        combine_query({"_id": doc_id}, area_scope_query(current_user)),
         {"$set": {
             "previous_doses": new_prev,
             "vaccines_remaining": remaining,
@@ -316,7 +456,11 @@ async def record_vaccination(child_id: str, payload: dict = None):
     )
 
     await tasks.update_many(
-        {"$or": [{"child_id": real_child_id}, {"child_id": str(doc_id)}], "status": {"$ne": "Completed"}},
+        combine_query(
+            {"child_id": {"$in": [str(real_child_id), str(doc_id)]}},
+            await task_scope_query(current_user),
+            {"status": {"$ne": "Completed"}},
+        ),
         {"$set": {"status": "Completed"}},
     )
 
@@ -595,19 +739,9 @@ def extract_children_from_table(rows: list):
 # ---------------------------------------------------------------------------
 @app.delete("/api/children/garbled")
 @app.delete("/children/garbled")
-async def clean_garbled_children():
-    """Purges any child records with unprintable or garbled binary names."""
-    all_docs = await children.find({}).to_list(5000)
-    garbled_ids = []
-    for d in all_docs:
-        name = d.get("name", "")
-        if not re.search(r'[a-zA-Z]', name) or re.search(r'[\x00-\x1f\x7f-\xff\ufffd]', name) or re.search(r'[\?=\+\[\]\{\}<>~`\\\/]{3,}', name):
-            garbled_ids.append(d["_id"])
-            
-    if garbled_ids:
-        res = await children.delete_many({"_id": {"$in": garbled_ids}})
-        return {"message": "Garbled entries purged successfully", "deleted_count": res.deleted_count}
-    return {"message": "No garbled entries found", "deleted_count": 0}
+async def clean_garbled_children(current_user: dict = Depends(get_current_user)):
+    """Disabled: bulk deletion is unsafe when records are shared by area."""
+    raise HTTPException(status_code=403, detail="Bulk cleanup is disabled to protect shared area records. No records were deleted.")
 
 
 # ---------------------------------------------------------------------------
@@ -617,14 +751,8 @@ async def clean_garbled_children():
 @app.post("/api/children/import-svg")
 @app.post("/children/import-file")
 @app.post("/children/import-svg")
-async def import_file_endpoint(payload: dict):
+async def import_file_endpoint(payload: dict, current_user: dict = Depends(get_current_user)):
     try:
-        # Purge existing garbled entries first
-        all_docs = await children.find({}).to_list(5000)
-        garbled_ids = [d["_id"] for d in all_docs if not re.search(r'[a-zA-Z]', d.get("name", "")) or re.search(r'[\x00-\x1f\x7f-\xff\ufffd]', d.get("name", "")) or re.search(r'[\?=\+\[\]\{\}<>~`\\\/]{3,}', d.get("name", ""))]
-        if garbled_ids:
-            await children.delete_many({"_id": {"$in": garbled_ids}})
-
         filename = payload.get("filename", "imported_file.xlsx").lower()
         file_base64 = payload.get("file_content_base64", "")
         file_text = payload.get("svg_content", payload.get("file_content_text", ""))
@@ -703,11 +831,13 @@ async def import_file_endpoint(payload: dict):
 
         await svg_imports.insert_one({
             "import_id": f"IMP-{uuid.uuid4().hex[:6].upper()}",
+            "asha_id": current_user["asha_id"],
             "filename": filename,
             "created_at": datetime.now(timezone.utc),
         })
 
         created_children_res = []
+        record_area = get_record_area(current_user, payload)
 
         for block in extracted_child_blocks:
             c_name = clean_text_str(block.get("name"))
@@ -722,6 +852,7 @@ async def import_file_endpoint(payload: dict):
 
             child_doc = {
                 "child_id": child_id,
+                "asha_id": current_user["asha_id"],
                 "name": c_name,
                 "child_name": c_name,
                 "parent_name": block.get("parent_name") or f"Parent of {c_name}",
@@ -729,8 +860,10 @@ async def import_file_endpoint(payload: dict):
                 "sex": block.get("sex", "Male"),
                 "phone": str(block.get("phone", "9876543210")),
                 "parent_phone": str(block.get("phone", "9876543210")),
-                "district": block.get("district", "Delhi Central"),
-                "state": block.get("state", "Delhi"),
+                "district": record_area["district"],
+                "state": record_area["state"],
+                "assigned_area": record_area["assigned_area"],
+                "area_key": record_area["area_key"],
                 "area_type": block.get("area_type", "Urban"),
                 "mother_education_years": 10,
                 "anc_4_plus": "Yes",
@@ -763,6 +896,8 @@ async def import_file_endpoint(payload: dict):
             "records_created": len(created_children_res),
             "children": created_children_res,
         }
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -772,35 +907,262 @@ async def import_file_endpoint(payload: dict):
 # ---------------------------------------------------------------------------
 @app.get("/api/vaccines")
 @app.get("/vaccines")
-async def get_vaccine_inventory():
-    docs = await vaccine_inventory.find({}).sort("expiry_date", 1).to_list(1000)
+async def get_vaccine_inventory(current_user: dict = Depends(get_current_user)):
+    docs = await vaccine_inventory.find(await inventory_scope_query(current_user)).sort("expiry_date", 1).to_list(1000)
     return [serialize(d) for d in docs]
 
 
 @app.post("/api/vaccines")
 @app.post("/vaccines")
-async def create_vaccine_entry(payload: dict):
+async def create_vaccine_entry(payload: dict, current_user: dict = Depends(get_current_user)):
     try:
+        received = int(payload.get("quantity_received", 0))
+        used = int(payload.get("quantity_used", 0))
+        if received < 0 or used < 0 or used > received:
+            raise HTTPException(status_code=400, detail="Quantities must be non-negative, and quantity used cannot exceed quantity received.")
+        expiry_date = str(payload.get("expiry_date", "")).strip()
+        if used > 0 and expiry_date and expiry_date[:10] < datetime.now(timezone.utc).strftime("%Y-%m-%d"):
+            raise HTTPException(status_code=400, detail="Usage cannot be recorded against an expired vaccine batch.")
+
+        record_area = get_record_area(current_user, payload)
+        now = datetime.now(timezone.utc)
         batch_id = payload.get("batch_number") or f"BAT-{uuid.uuid4().hex[:6].upper()}"
+        audit_log = []
+        for action, quantity in (("stock_received", received), ("stock_used", used)):
+            if quantity:
+                audit_log.append({
+                    "action": action,
+                    "quantity": quantity,
+                    "actor_asha_id": current_user["asha_id"],
+                    "actor_name": current_user.get("name", ""),
+                    "timestamp": now,
+                })
+
         doc = {
+            "asha_id": current_user["asha_id"],
+            "state": record_area["state"],
+            "district": record_area["district"],
+            "assigned_area": record_area["assigned_area"],
+            "area_key": record_area["area_key"],
             "vaccine_id": f"VAC-{uuid.uuid4().hex[:6].upper()}",
             "vaccine_name": payload.get("vaccine_name", "BCG"),
             "batch_number": batch_id,
-            "quantity_received": int(payload.get("quantity_received", 0)),
-            "quantity_used": int(payload.get("quantity_used", 0)),
+            "quantity_received": received,
+            "quantity_used": used,
+            "quantity_transferred_in": 0,
+            "quantity_transferred_out": 0,
             "expiry_date": payload.get("expiry_date", ""),
             "manufacturer": payload.get("manufacturer", "Serum Institute"),
             "storage_location": payload.get("storage_location", "Primary Health Centre"),
             "notes": payload.get("notes", ""),
-            "created_at": datetime.now(timezone.utc),
+            "created_at": now,
+            "created_by": current_user["asha_id"],
+            "audit_log": audit_log,
         }
         await vaccine_inventory.insert_one(doc)
-        return {
-            "message": "Vaccine stock record saved successfully",
-            "vaccine": serialize(doc),
-        }
+        return {"message": "Vaccine stock record saved successfully", "vaccine": serialize(doc)}
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.patch("/api/vaccines/{vaccine_id}")
+@app.patch("/vaccines/{vaccine_id}")
+async def adjust_vaccine_inventory(vaccine_id: str, payload: dict, current_user: dict = Depends(get_current_user)):
+    """Record a stock receipt or usage adjustment with an audit entry."""
+    try:
+        received_delta = int(payload.get("quantity_received_delta", 0))
+        used_delta = int(payload.get("quantity_used_delta", 0))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Quantity adjustments must be whole numbers.")
+
+    if received_delta < 0 or used_delta < 0 or (received_delta == 0 and used_delta == 0):
+        raise HTTPException(status_code=400, detail="Provide a positive stock adjustment.")
+
+    identifiers = [{"vaccine_id": vaccine_id}]
+    try:
+        identifiers.append({"_id": ObjectId(vaccine_id)})
+    except Exception:
+        pass
+
+    scope = await inventory_scope_query(current_user)
+    base_query = combine_query({"$or": identifiers}, scope)
+    visible = await vaccine_inventory.find_one(base_query)
+    if not visible:
+        raise HTTPException(status_code=404, detail="Vaccine stock record not found.")
+
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    expiry = str(visible.get("expiry_date", ""))[:10]
+    if (used_delta or received_delta) and expiry and expiry < today_str:
+        raise HTTPException(status_code=400, detail="Stock adjustments are blocked because this vaccine batch has expired. Create a new batch for new stock.")
+
+    now = datetime.now(timezone.utc)
+    audit_entries = []
+    for action, quantity in (("stock_received", received_delta), ("stock_used", used_delta)):
+        if quantity:
+            audit_entries.append({
+                "action": action,
+                "quantity": quantity,
+                "actor_asha_id": current_user["asha_id"],
+                "actor_name": current_user.get("name", ""),
+                "timestamp": now,
+            })
+
+    availability_guard = {"$expr": {"$lte": [
+        {"$add": [
+            {"$ifNull": ["$quantity_used", 0]},
+            {"$ifNull": ["$quantity_transferred_out", 0]},
+            used_delta,
+        ]},
+        {"$add": [
+            {"$ifNull": ["$quantity_received", 0]},
+            {"$ifNull": ["$quantity_transferred_in", 0]},
+            received_delta,
+        ]},
+    ]}}
+    result = await vaccine_inventory.update_one(
+        combine_query(base_query, availability_guard),
+        {
+            "$inc": {"quantity_received": received_delta, "quantity_used": used_delta},
+            "$push": {"audit_log": {"$each": audit_entries}},
+        },
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=400, detail="Stock usage cannot exceed available quantity (after transfers).")
+
+    updated = await vaccine_inventory.find_one(base_query)
+    return {"message": "Inventory adjustment recorded successfully.", "vaccine": serialize(updated)}
+
+
+@app.post("/api/vaccines/transfer")
+@app.post("/vaccines/transfer")
+async def transfer_vaccine_stock(payload: dict, admin: dict = Depends(get_current_admin)):
+    """Transfer a batch between areas atomically; only administrators may transfer stock."""
+    try:
+        quantity = int(payload.get("quantity", 0))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="Transfer quantity must be a whole number.")
+    if quantity <= 0:
+        raise HTTPException(status_code=400, detail="Transfer quantity must be greater than zero.")
+
+    source_id = str(payload.get("source_vaccine_id", "")).strip()
+    if not source_id:
+        raise HTTPException(status_code=400, detail="Select a source batch.")
+    source_ids = [{"vaccine_id": source_id}]
+    try:
+        source_ids.append({"_id": ObjectId(source_id)})
+    except Exception:
+        pass
+
+    destination = get_record_area(admin, payload)
+    transfer_id = f"TRF-{uuid.uuid4().hex[:10].upper()}"
+    now = datetime.now(timezone.utc)
+    client = vaccine_inventory.database.client
+
+    # Atlas uses a replica set and supports transactions. This keeps source and
+    # destination stock changes together: either both commit or neither does.
+    async with await client.start_session() as session:
+        async with session.start_transaction():
+            source = await vaccine_inventory.find_one({"$or": source_ids}, session=session)
+            if not source:
+                raise HTTPException(status_code=404, detail="Source vaccine batch not found.")
+
+            source_available = (
+                int(source.get("quantity_received", 0) or 0)
+                + int(source.get("quantity_transferred_in", 0) or 0)
+                - int(source.get("quantity_used", 0) or 0)
+                - int(source.get("quantity_transferred_out", 0) or 0)
+            )
+            if quantity > source_available:
+                raise HTTPException(status_code=400, detail="Transfer quantity exceeds available source stock.")
+
+            source_expiry = str(source.get("expiry_date", ""))[:10]
+            today_str = now.strftime("%Y-%m-%d")
+            if source_expiry and source_expiry < today_str:
+                raise HTTPException(status_code=400, detail="Expired batches cannot be transferred as usable stock.")
+
+            try:
+                source_area = get_area_identity(source)
+            except HTTPException:
+                raise HTTPException(status_code=400, detail="Source batch has incomplete area details and cannot be transferred safely.")
+            if source_area == get_area_identity(destination):
+                raise HTTPException(status_code=400, detail="Choose a destination different from the source area.")
+
+            source_audit = {
+                "action": "transfer_out",
+                "quantity": quantity,
+                "transfer_id": transfer_id,
+                "destination_state": destination["state"],
+                "destination_district": destination["district"],
+                "destination_area": destination["assigned_area"],
+                "actor_asha_id": admin["asha_id"],
+                "actor_name": admin.get("name", ""),
+                "timestamp": now,
+            }
+            source_guard = {"$expr": {"$gte": [
+                {"$subtract": [
+                    {"$subtract": [
+                        {"$add": [
+                            {"$ifNull": ["$quantity_received", 0]},
+                            {"$ifNull": ["$quantity_transferred_in", 0]},
+                        ]},
+                        {"$ifNull": ["$quantity_used", 0]},
+                    ]},
+                    {"$ifNull": ["$quantity_transferred_out", 0]},
+                ]},
+                quantity,
+            ]}}
+            source_update = await vaccine_inventory.update_one(
+                combine_query({"_id": source["_id"]}, source_guard),
+                {
+                    "$inc": {"quantity_transferred_out": quantity},
+                    "$push": {"audit_log": source_audit},
+                },
+                session=session,
+            )
+            if source_update.matched_count != 1:
+                raise HTTPException(status_code=409, detail="Source stock changed during transfer. Refresh and try again.")
+
+            destination_doc = {
+                "asha_id": admin["asha_id"],
+                "state": destination["state"],
+                "district": destination["district"],
+                "assigned_area": destination["assigned_area"],
+                "area_key": destination["area_key"],
+                "vaccine_id": f"VAC-{uuid.uuid4().hex[:6].upper()}",
+                "vaccine_name": source.get("vaccine_name", "Unknown vaccine"),
+                "batch_number": source.get("batch_number", ""),
+                "quantity_received": 0,
+                "quantity_used": 0,
+                "quantity_transferred_in": quantity,
+                "quantity_transferred_out": 0,
+                "expiry_date": source.get("expiry_date", ""),
+                "manufacturer": source.get("manufacturer", ""),
+                "storage_location": payload.get("storage_location") or source.get("storage_location", ""),
+                "notes": f"Transferred from {source.get('assigned_area', 'source area')} | Transfer {transfer_id}",
+                "created_at": now,
+                "created_by": admin["asha_id"],
+                "transfer_id": transfer_id,
+                "audit_log": [{
+                    "action": "transfer_in",
+                    "quantity": quantity,
+                    "transfer_id": transfer_id,
+                    "source_state": source.get("state", ""),
+                    "source_district": source.get("district", ""),
+                    "source_area": source.get("assigned_area", ""),
+                    "actor_asha_id": admin["asha_id"],
+                    "actor_name": admin.get("name", ""),
+                    "timestamp": now,
+                }],
+            }
+            await vaccine_inventory.insert_one(destination_doc, session=session)
+
+    return {
+        "message": f"Transferred {quantity} units successfully.",
+        "transfer_id": transfer_id,
+        "destination_vaccine": serialize(destination_doc),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -808,8 +1170,8 @@ async def create_vaccine_entry(payload: dict):
 # ---------------------------------------------------------------------------
 @app.get("/api/priority")
 @app.get("/priority")
-async def get_priority(filter: str = Query(default="All")):
-    docs = await children.find({}).to_list(1000)
+async def get_priority(filter: str = Query(default="All"), current_user: dict = Depends(get_current_user)):
+    docs = await children.find(area_scope_query(current_user)).to_list(1000)
 
     for d in docs:
         d["_id"] = str(d["_id"])
@@ -855,8 +1217,8 @@ def normalize_vaccine_key(name: str) -> str:
 
 @app.get("/api/analytics/summary")
 @app.get("/analytics/summary")
-async def get_analytics():
-    docs = await children.find({}).to_list(2000)
+async def get_analytics(current_user: dict = Depends(get_current_user)):
+    docs = await children.find(area_scope_query(current_user)).to_list(2000)
     total = len(docs)
     high = sum(1 for d in docs if d.get("risk_level") == "High")
     med = sum(1 for d in docs if d.get("risk_level") == "Medium")
@@ -868,12 +1230,12 @@ async def get_analytics():
     pending = sum(d.get("vaccines_remaining", 0) for d in docs)
     vaccinated = sum(1 for d in docs if d.get("vaccines_remaining", 0) == 0)
 
-    task_docs = await tasks.find({}).to_list(2000)
+    task_docs = await tasks.find(await task_scope_query(current_user)).to_list(2000)
     p_tasks = sum(1 for t in task_docs if t.get("status") == "Pending")
     ip_tasks = sum(1 for t in task_docs if t.get("status") == "In Progress")
     c_tasks = sum(1 for t in task_docs if t.get("status") == "Completed")
 
-    inv_docs = await vaccine_inventory.find({}).to_list(2000)
+    inv_docs = await vaccine_inventory.find(await inventory_scope_query(current_user)).to_list(2000)
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     w_str = (datetime.now(timezone.utc) + timedelta(days=7)).strftime("%Y-%m-%d")
     m_str = (datetime.now(timezone.utc) + timedelta(days=30)).strftime("%Y-%m-%d")
@@ -888,7 +1250,9 @@ async def get_analytics():
             exp_date = d.get("expiry_date", "")
             rec = int(d.get("quantity_received", 0))
             used = int(d.get("quantity_used", 0))
-            rem = max(rec - used, 0)
+            transferred_in = int(d.get("quantity_transferred_in", 0))
+            transferred_out = int(d.get("quantity_transferred_out", 0))
+            rem = max(rec + transferred_in - used - transferred_out, 0)
             if not exp_date:
                 continue
             if exp_date < today_str:
@@ -903,6 +1267,8 @@ async def get_analytics():
 
     total_rec_v = sum(d.get("quantity_received", 0) for d in inv_docs) if inv_docs else total * 12
     total_used_v = sum(d.get("quantity_used", 0) for d in inv_docs) if inv_docs else completed
+    total_transferred_in_v = sum(d.get("quantity_transferred_in", 0) for d in inv_docs)
+    total_transferred_out_v = sum(d.get("quantity_transferred_out", 0) for d in inv_docs)
 
     vaccines_config = [
         {"id": "bcg", "name": "BCG", "target_age": "At Birth", "dose_num": 1},
@@ -962,7 +1328,9 @@ async def get_analytics():
         "visits_completed": c_tasks,
         "vaccines_received": total_rec_v,
         "vaccines_used": total_used_v,
-        "vaccines_not_used": max(total_rec_v - total_used_v, 0),
+        "vaccines_not_used": max(total_rec_v + total_transferred_in_v - total_used_v - total_transferred_out_v, 0),
+        "vaccines_transferred_in": total_transferred_in_v,
+        "vaccines_transferred_out": total_transferred_out_v,
         "expired_vaccines": all_expired,
         "expiry_in_week": all_exp_w,
         "expiry_in_month": all_exp_m,
@@ -971,7 +1339,7 @@ async def get_analytics():
 
 
 @app.post("/predict")
-def predict_endpoint(payload: dict):
+def predict_endpoint(payload: dict, current_user: dict = Depends(get_current_user)):
     return run_prediction(payload)
 
 
@@ -980,7 +1348,7 @@ def predict_endpoint(payload: dict):
 # ---------------------------------------------------------------------------
 @app.post("/api/chat")
 @app.post("/api/chatbot/ask")
-async def chat_endpoint(payload: dict):
+async def chat_endpoint(payload: dict, current_user: dict = Depends(get_current_user)):
     user_msg = payload.get("message", payload.get("question", ""))
     if not user_msg:
         raise HTTPException(status_code=400, detail="Message/question field is required.")
